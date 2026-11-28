@@ -1,0 +1,12 @@
+services:
+  watcher:
+    build: .
+    volumes:
+      # The project folder (which holds tasks.json) is mounted read-only.
+      # Mounting the folder rather than the single file means edits saved by
+      # editors that replace the file, and deleting/recreating tasks.json,
+      # are seen live (AC2.2, AC3.1). read_only: the watcher cannot change it.
+      - type: bind
+        source: .
+        target: /data
+        read_only: true

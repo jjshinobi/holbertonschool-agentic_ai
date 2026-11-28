@@ -1,4 +1,3 @@
-
 [
   { "id": 1, "action": "sync_database", "status": "pending" },
   { "id": 2, "action": "clear_cache", "status": "pending" },

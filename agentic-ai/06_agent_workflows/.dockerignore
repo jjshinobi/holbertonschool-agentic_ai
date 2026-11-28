@@ -1,0 +1,4 @@
+# Allow-list: the build context contains only what the image needs.
+*
+!package.json
+!watcher.js
