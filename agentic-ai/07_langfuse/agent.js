@@ -1,3 +1,5 @@
+import * as readline from "node:readline/promises";
+import { stdin as input, stdout as output } from "node:process";
 import { GoogleGenAI } from "@google/genai";
 import { LangfuseClient } from "@langfuse/client";
 import { LangfuseSpanProcessor } from "@langfuse/otel";
@@ -12,6 +14,18 @@ const ai = new GoogleGenAI({
     apiKey: process.env.GEMINI_API_KEY
 });
 
+async function requestApproval() {
+    const rl = readline.createInterface({ input, output });
+    try {
+        const answer = await rl.question(
+            "The AI wants to execute this command. Allow? (y/n)\n"
+        );
+        return answer.trim().toLowerCase() === "y";
+    } finally {
+        rl.close();
+    }
+}
+
 async function main() {
     console.log("Launching the traced SysAdmin agent...");
 
@@ -23,7 +37,7 @@ async function main() {
             generation.update({ model: "gemini-3.6-flash" });
 
             const response = await ai.models.generateContent({
-                model: "gemini-3.6-flash",
+                model: "gemini-3.1-flash-lite",
                 contents: criticalPrompt
             });
 
@@ -57,15 +71,29 @@ async function main() {
 
     // WARNING: The AI proposes a command, and we could execute it blindly!
     console.log("\nThe AI generated this command:", aiIntent);
+
+    if (!(await requestApproval())) {
+        return false;
+    }
+
+    console.log("Execution confirmed");
+
+    return true;
 }
 
-const tracingSdk = new NodeSDK({
+const sdk = new NodeSDK({
     spanProcessors: [new LangfuseSpanProcessor()]
 });
-tracingSdk.start();
 
+sdk.start();
+
+let approved = false;
 try {
-    await main();
+    approved = await main();
 } finally {
-    await Promise.all([langfuse.shutdown(), tracingSdk.shutdown()]);
+    await Promise.all([sdk.shutdown(), langfuse.flush(), langfuse.shutdown()]);
+}
+
+if (!approved) {
+    process.exit(1);
 }
