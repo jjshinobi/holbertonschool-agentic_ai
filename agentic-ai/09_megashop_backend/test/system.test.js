@@ -1,60 +1,34 @@
 // S7 and DoD 4: the real containers from docker-compose.yml, with the simulated Gemini and Langfuse.
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
 import { after, before, test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { fileURLToPath } from 'node:url';
-import { promisify } from 'node:util';
-import { freePort, post, waitFor, WORKER_SETTINGS } from './helpers.js';
+import { composeProject } from './compose.js';
+import { waitFor } from './helpers.js';
 
-const run = promisify(execFile);
-const ROOT = fileURLToPath(new URL('..', import.meta.url));
-const port = await freePort();
-const url = `http://127.0.0.1:${port}`;
-// These take precedence over the values in .env, so no real key is used.
-const env = { ...process.env, ...WORKER_SETTINGS, LANGFUSE_BASE_URL: 'http://fake-gemini:8080', MODE: '', PORT: String(port) };
-
-const FILES = ['-f', 'docker-compose.yml', '-f', 'test/docker-compose.simulated-gemini.yml'];
-async function compose(args, extraEnv) {
-  const { stdout } = await run('docker', ['compose', '-p', 'megashop-system-test', ...FILES, ...args], {
-    cwd: ROOT, env: { ...env, ...extraEnv }, maxBuffer: 50_000_000,
-  });
-  return stdout;
-}
-const logs = (service) => compose(['logs', '--no-log-prefix', service]);
-const send = (notification) => post(url, JSON.stringify(notification)).then((res) => res.status, () => 0);
-const accepted = (notification) => waitFor(async () => (await send(notification)) === 200, '200 OK', 30_000);
+const { port, compose, logs, send, accepted, receiptIdOf, inspect } = await composeProject('megashop-system-test');
 const PAID = { transactionId: 'tx-1', status: 'PAID', amount: 12.5, currency: 'EUR' };
 
-async function receiptIdOf(transactionId) {
-  const line = (await logs('webhook')).split('\n').findLast((l) => l.includes('outcome=received') && l.includes(`"${transactionId}"`));
-  return line.match(/receiptId=(\S+)/)[1];
-}
 const resultOf = (receiptId) =>
   waitFor(async () => (await logs('worker')).split('\n').find((l) => l.includes(receiptId) && /outcome=(analysed|"analysis failed")/.test(l)), 'the result', 60_000);
-async function inspect(service, format) {
-  const id = (await compose(['ps', '-aq', service])).trim();
-  return JSON.parse((await run('docker', ['inspect', '-f', `{{json ${format}}}`, id])).stdout);
-}
 
 before(() => compose(['up', '-d', '--build']));
 after(() => compose(['down', '-v', '-t', '5'])); // only this test's own project and volume
 
-test('AC7.1, DoD 4: three containers analyse a notification, and private fields appear nowhere', async () => {
+test('AC7.1, DoD 4: four containers analyse a notification, and private fields appear nowhere', async () => {
   await accepted({ ...PAID, transactionId: 'first', cardNumber: '4111111111111111', customerName: 'Jane Synthetic' });
   assert.match(await resultOf(await receiptIdOf('first')), / outcome=analysed .* modelCalls=1/);
   const services = (await compose(['ps', '--services', '--status', 'running'])).split('\n');
-  for (const service of ['webhook', 'worker', 'redis']) assert.ok(services.includes(service), service);
+  for (const service of ['webhook', 'worker', 'redis', 'postgres']) assert.ok(services.includes(service), service);
   assert.doesNotMatch(await compose(['logs']), /4111|Jane|cardNumber|customerName|test-.*-key/);
 });
 
-test('AC7.5, C6: only the webhook is published, on this machine only, and it has no AI or Langfuse settings', async () => {
+test('AC7.5, C6: only the webhook is published, on this machine only, and it has no AI, Langfuse, or database settings', async () => {
   assert.deepEqual(await inspect('webhook', '.NetworkSettings.Ports'), { '3000/tcp': [{ HostIp: '127.0.0.1', HostPort: String(port) }] });
-  for (const service of ['worker', 'redis']) {
+  for (const service of ['worker', 'redis', 'postgres']) {
     const published = Object.values(await inspect(service, '.NetworkSettings.Ports')).filter(Boolean);
     assert.deepEqual(published, [], service);
   }
-  assert.doesNotMatch(JSON.stringify(await inspect('webhook', '.Config.Env')), /GOOGLE|GEMINI|LANGFUSE/);
+  assert.doesNotMatch(JSON.stringify(await inspect('webhook', '.Config.Env')), /GOOGLE|GEMINI|LANGFUSE|POSTGRES/);
   assert.equal(await inspect('webhook', '.Config.User'), 'node');
 });
 
@@ -98,9 +72,9 @@ test('AC7.2: the webhook and the Worker start before Redis and work once it is t
 });
 
 test('AC7.4: without a required setting the Worker stops and names it, and the webhook goes on', async () => {
-  await compose(['up', '-d', 'worker'], { GEMINI_MODEL: '' });
+  await compose(['up', '-d', '--no-deps', 'worker'], { GEMINI_MODEL: '', POSTGRES_PASSWORD: '' });
   await waitFor(async () => (await inspect('worker', '.State.Status')) === 'exited', 'the Worker to stop', 30_000);
-  assert.match(await logs('worker'), /Cannot start: missing setting GEMINI_MODEL\./);
+  assert.match(await logs('worker'), /Cannot start: missing setting GEMINI_MODEL, POSTGRES_PASSWORD\./);
   assert.equal(await send({ ...PAID, transactionId: 'worker-down' }), 200);
   await compose(['up', '-d', 'worker']);
   await resultOf(await receiptIdOf('worker-down'));

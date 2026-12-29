@@ -1,8 +1,8 @@
 {
   "name": "megashop-backend",
-  "version": "2.0.0",
+  "version": "3.0.0",
   "private": true,
-  "description": "Receives bank payment notifications, queues them in Redis, and has a Worker assess each one with Gemini.",
+  "description": "Receives bank payment notifications, queues them in Redis, and has a Worker assess each one with Gemini and update its order.",
   "type": "module",
   "main": "server.js",
   "engines": {
@@ -12,9 +12,9 @@
     "start": "node --env-file-if-exists=.env server.js",
     "start:worker": "node --env-file-if-exists=.env worker.js",
     "failed-jobs": "node --env-file-if-exists=.env failed-jobs.js",
-    "test": "node --test --test-force-exit test/server.test.js test/queue.test.js test/worker.test.js test/recovery.test.js",
+    "test": "node --test --test-force-exit test/server.test.js test/queue.test.js test/worker.test.js test/recovery.test.js test/orders.test.js",
     "test:load": "node --test --test-force-exit test/load.test.js",
-    "test:system": "node --test --test-force-exit test/system.test.js",
+    "test:system": "node --test --test-force-exit test/system.test.js test/approval.test.js",
     "test:quality": "node --env-file=.env --test --test-force-exit test/quality.test.js"
   },
   "dependencies": {
@@ -24,6 +24,7 @@
     "@opentelemetry/sdk-trace": "3.2.0",
     "bullmq": "6.9.4",
     "express": "5.3.0",
-    "ioredis": "6.2.0"
+    "ioredis": "6.2.0",
+    "pg": "8.23.1"
   }
 }

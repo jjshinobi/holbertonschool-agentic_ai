@@ -4,7 +4,7 @@ import { after, before, test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { startFakeGemini } from './fake-gemini.js';
 import {
-  finalLine, isFinal, linesFor, listFailedJobs, notify, startRedis, startServer, startWorker, waitFor,
+  finalLine, isFinal, linesFor, listFailedJobs, notify, startPostgres, startRedis, startServer, startWorker, waitFor,
 } from './helpers.js';
 
 const VALID = { transactionId: 'tx-secret-1', status: 'PAID', amount: 12.5, currency: 'EUR' };
@@ -13,12 +13,13 @@ const simulate = (status) => ({ ...VALID, status, amount: (amount += 1) });
 
 let redis;
 let gemini;
+let postgres;
 let server;
 let worker;
 before(async () => {
-  [redis, gemini] = await Promise.all([startRedis(), startFakeGemini()]);
+  [redis, gemini, postgres] = await Promise.all([startRedis(), startFakeGemini(), startPostgres()]);
   server = await startServer(redis);
-  worker = await startWorker(redis, gemini);
+  worker = await startWorker(redis, gemini, postgres.env); // no order matches, so updates end at once
 });
 after(async () => {
   gemini.close();
@@ -156,9 +157,11 @@ test('S4 to S6 with one running Worker', { concurrency: true }, async (t) => {
   });
 });
 
-test('BR11, QR3: analysed jobs leave Redis, and nothing private is on a console', () => {
+test('BR11, QR3: analysed jobs and finished updates leave Redis, and nothing private is on a console', () => {
   assert.doesNotMatch(redis.dump(), /All fields look ordinary|"value":"77\.5"/);
-  assert.doesNotMatch(worker.output.stdout + worker.output.stderr, /tx-secret|4111|Jane|test-.*-key|SECRET/);
+  // Only the update lines show the transaction ID (AC8.1).
+  const output = (worker.output.stdout + worker.output.stderr).replace(/(outcome="order unchanged" .*transactionId=)"tx-secret-1"/g, '$1');
+  assert.doesNotMatch(output, /tx-secret|4111|Jane|test-.*-key|SECRET/);
 });
 
 test('AC4.5, AC6.4: a normal stop finishes the call in progress and sends its record', async () => {

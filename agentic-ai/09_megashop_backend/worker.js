@@ -1,10 +1,15 @@
-// MegaShop Worker: takes notifications from the Redis queue and has Gemini assess each one.
-// The result is advisory (spec BR2): nothing may act on it.
+// MegaShop Worker: takes notifications from the Redis queue, has Gemini assess each one, then updates its
+// order. The assessment is advisory (spec BR2): it never decides an update. A refund waits for a person (BR14).
 import { Queue, UnrecoverableError, Worker } from 'bullmq';
-import { cutText, quote, writeEvent } from './console.js';
+import { openTerminal } from './approval.js';
+import { cutText, formatField, quote, writeEvent } from './console.js';
 import { CallError, callGemini, describeForModel, readAssessment } from './gemini.js';
-import { connectRedis, MAX_CALLS, QUEUE_NAME } from './queue.js';
+import { connectOrders } from './orders.js';
+import {
+  connectRedis, MAX_CALLS, QUEUE_NAME, REFUND_QUEUE_NAME, UPDATE_OPTIONS, UPDATE_QUEUE_NAME,
+} from './queue.js';
 import { startTelemetry } from './telemetry.js';
+import { createUpdater, findUpdate } from './updates.js';
 
 const REQUIRED_SETTINGS = [
   'GOOGLE_GENERATIVE_AI_API_KEY',
@@ -12,6 +17,7 @@ const REQUIRED_SETTINGS = [
   'LANGFUSE_PUBLIC_KEY',
   'LANGFUSE_SECRET_KEY',
   'LANGFUSE_BASE_URL',
+  'POSTGRES_PASSWORD',
 ];
 const RETRY_WAITS_MS = [5_000, 10_000, 20_000]; // BR9: before the second, third, and fourth calls
 const MAX_STATED_WAIT_MS = 60_000; // BR9
@@ -33,10 +39,10 @@ async function analyse(job) {
   let assessment;
   try {
     const input = describeForModel(job.data.fields);
-    assessment = await telemetry.record({ receiptId, callNumber, input }, async (recordAnswer) => {
+    assessment = await telemetry.record({ receiptId, callNumber, input }, async (recordAnswer, traceId) => {
       const answer = await callGemini(input);
       recordAnswer(answer);
-      return readAssessment(answer.text);
+      return { ...readAssessment(answer.text), traceId };
     });
   } catch (err) {
     const kind = err instanceof CallError ? err.message : 'internal-error';
@@ -45,8 +51,20 @@ async function analyse(job) {
   }
 
   // Before the job leaves the queue, so a crash in between repeats the line instead of losing it (BR10).
-  const reason = quote(cutText(assessment.reason, MAX_REASON_LENGTH));
-  await writeEvent('analysed', receiptId, `riskLevel=${assessment.riskLevel} reason=${reason} modelCalls=${callNumber}`);
+  const { riskLevel, traceId } = assessment;
+  const reason = cutText(assessment.reason, MAX_REASON_LENGTH);
+  await writeEvent('analysed', receiptId, `riskLevel=${riskLevel} reason=${quote(reason)} modelCalls=${callNumber}`);
+  await queueUpdate(receiptId, { ...job.data, riskLevel, reason, traceId });
+}
+
+// The update is a job of its own, so repeating or delaying it never repeats the model call.
+async function queueUpdate(receiptId, data) {
+  const update = findUpdate(data.fields);
+  if (!update) return; // AC8.3
+  await (update.needsApproval ? refundQueue : updateQueue).add('update', data, { ...UPDATE_OPTIONS, jobId: receiptId });
+  if (update.needsApproval) {
+    await writeEvent('"refund awaiting approval"', receiptId, `transactionId=${formatField(data.fields.transactionId)}`);
+  }
 }
 
 async function giveUp(receiptId, kind, calls) {
@@ -80,7 +98,11 @@ checkSettings();
 const telemetry = startTelemetry();
 const redis = connectRedis({ maxRetriesPerRequest: null }); // commands wait for Redis to return
 
-const worker = new Worker(QUEUE_NAME, analyse, {
+const [analysisQueue, updateQueue, refundQueue] = [QUEUE_NAME, UPDATE_QUEUE_NAME, REFUND_QUEUE_NAME].map((name) =>
+  new Queue(name, { connection: redis }).on('error', () => {}),
+);
+
+const WORKER_OPTIONS = {
   connection: redis,
   concurrency: CONCURRENCY,
   // A job whose Worker died becomes available when its 30-second lock expires, and the next check finds it:
@@ -91,30 +113,58 @@ const worker = new Worker(QUEUE_NAME, analyse, {
   // lose the result line. `analyse` itself ends such a job.
   maxStalledCount: Number.MAX_SAFE_INTEGER,
   runRetryDelay: 2_000, // AC7.3
+};
+
+const workers = [];
+function startWorker(name, processJob, options) {
+  const worker = new Worker(name, processJob, { ...WORKER_OPTIONS, ...options });
+  // Connection problems are reported by connectRedis. Anything else is shown by name only (QR3).
+  worker.on('error', (err) => {
+    if (redis.status === 'ready') {
+      console.error(`time=${new Date().toISOString()} event="queue error" error=${err.code ?? err.name}`);
+    }
+  });
+  workers.push(worker);
+  return worker;
+}
+
+startWorker(QUEUE_NAME, analyse, {
   settings: {
     backoffStrategy: (attempt, type, err) => err.waitMs ?? RETRY_WAITS_MS.at(-1),
   },
 });
-// Connection problems are reported by connectRedis. Anything else is shown by name only (QR3).
-worker.on('error', (err) => {
-  if (redis.status === 'ready') {
-    console.error(`time=${new Date().toISOString()} event="queue error" error=${err.code ?? err.name}`);
-  }
-});
 
-const queue = new Queue(QUEUE_NAME, { connection: redis });
-queue.on('error', () => {});
-const removeOldFailures = () => queue.clean(FAILED_JOB_RETENTION_MS, 0, 'failed').catch(() => {});
+const questions = new AbortController();
+const terminal = openTerminal();
+const processUpdate = createUpdater({ orders: connectOrders(), telemetry, terminal, stopping: questions.signal });
+startWorker(UPDATE_QUEUE_NAME, processUpdate);
+if (terminal) {
+  const approvals = startWorker(REFUND_QUEUE_NAME, processUpdate, { concurrency: 1 }); // AC9.6
+  terminal.onClose(() => {
+    console.error('The terminal was closed. Refunds wait until the Worker is restarted with one.');
+    questions.abort();
+    approvals.close();
+  });
+} else {
+  console.error('No interactive terminal: refunds wait until the Worker is started with one.'); // AC9.7
+}
+
+const removeOldFailures = () => {
+  for (const queue of [analysisQueue, updateQueue, refundQueue]) {
+    queue.clean(FAILED_JOB_RETENTION_MS, 0, 'failed').catch(() => {});
+  }
+};
 removeOldFailures();
 setInterval(removeOldFailures, CLEANUP_INTERVAL_MS).unref();
 
 console.error('Worker started.');
 
 // Take no new jobs, let the calls in progress finish, send their records to Langfuse, then exit.
-// A job that does not finish in time stays in Redis and is picked up at the next start.
+// A job that does not finish in time, or a question still open, stays in Redis until the next start.
 async function stop() {
+  questions.abort();
   const grace = new Promise((resolve) => setTimeout(resolve, STOP_GRACE_MS));
-  await Promise.race([worker.close(), grace]);
+  await Promise.race([Promise.all(workers.map((worker) => worker.close())), grace]);
   await telemetry.stop();
   process.exit(0);
 }

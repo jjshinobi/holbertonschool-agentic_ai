@@ -9,7 +9,8 @@ import { Queue } from 'bullmq';
 import { QUEUE_NAME } from '../queue.js';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
-const REDIS_IMAGE = 'redis:8.12.2-alpine'; // the one in docker-compose.yml
+const REDIS_IMAGE = 'redis:8.12.2-alpine'; // these are the ones in docker-compose.yml
+const POSTGRES_IMAGE = 'postgres:18.7-alpine';
 export const PATH = '/webhooks/payments';
 
 // With --test-force-exit, a failed test cannot leave its processes behind or hang the run.
@@ -17,7 +18,7 @@ const children = [];
 const containers = [];
 process.once('exit', () => {
   children.forEach((child) => child.kill('SIGKILL'));
-  containers.forEach((name) => docker('rm', '-f', name));
+  containers.forEach((name) => docker('rm', '-f', '-v', name));
 });
 
 const docker = (...args) => execFileSync('docker', args, { stdio: 'pipe', encoding: 'utf8' });
@@ -72,10 +73,44 @@ export async function startRedis({ started = true } = {}) {
       const [command, ...args] = read[cli('type', key)];
       return `${key} ${cli(command, key, ...args)}`;
     }).join('\n'),
-    queue: () => new Queue(QUEUE_NAME, { connection: { url: `redis://127.0.0.1:${port}` } }),
+    queue: (name = QUEUE_NAME) => new Queue(name, { connection: { url: `redis://127.0.0.1:${port}` } }),
   };
   if (started) await redis.start();
   return redis;
+}
+
+// An order database of its own, created by the files in db/, also on a fixed port.
+export async function startPostgres() {
+  const port = await freePort();
+  const name = `megashop-test-postgres-${port}`;
+  containers.push(name);
+  docker(
+    'run', '-d', '--name', name, '-p', `127.0.0.1:${port}:5432`, '-v', `${ROOT}db:/docker-entrypoint-initdb.d:ro`,
+    '-e', 'POSTGRES_USER=megashop', '-e', `POSTGRES_PASSWORD=${WORKER_SETTINGS.POSTGRES_PASSWORD}`, POSTGRES_IMAGE,
+  );
+  // Over TCP: while the files in db/ run, only the local socket answers.
+  const sql = (query) => docker('exec', '-e', `PGPASSWORD=${WORKER_SETTINGS.POSTGRES_PASSWORD}`, name, 'psql', '-h', '127.0.0.1', '-U', 'megashop', '-qtAc', query).trim();
+  const ready = () =>
+    waitFor(() => {
+      try {
+        return sql('SELECT 1') === '1';
+      } catch {
+        return false;
+      }
+    }, 'PostgreSQL', 60_000);
+  await ready();
+  return {
+    env: { POSTGRES_PORT: String(port) },
+    sql,
+    statusOf: (transactionId) => sql(`SELECT status FROM orders WHERE transaction_id = '${transactionId}'`),
+    addOrder: (transactionId, status) =>
+      sql(`INSERT INTO orders VALUES ('order-${transactionId}', '${transactionId}', '${status}')`),
+    stop: () => docker('stop', name),
+    async start() {
+      docker('start', name);
+      await ready();
+    },
+  };
 }
 
 function spawnService(file, env) {
@@ -122,6 +157,7 @@ export const WORKER_SETTINGS = {
   GEMINI_MODEL: 'test-model',
   LANGFUSE_PUBLIC_KEY: 'test-public-key',
   LANGFUSE_SECRET_KEY: 'test-secret-key',
+  POSTGRES_PASSWORD: 'test-postgres-key',
 };
 
 export const spawnWorker = (env = {}) => spawnService('worker.js', env);
@@ -132,6 +168,7 @@ export async function startWorker(redis, gemini, env = {}) {
     REDIS_URL: redis.url,
     GEMINI_BASE_URL: gemini.url,
     LANGFUSE_BASE_URL: gemini.url,
+    POSTGRES_PORT: '1', // no database, unless the test provides one
     ...env,
   });
   await untilOutput(worker, /Worker started/);

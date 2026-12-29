@@ -1,4 +1,5 @@
-# MegaShop backend: webhook -> Redis queue -> Worker -> Gemini, with each model call recorded in Langfuse.
+# MegaShop backend: webhook -> Redis queue -> Worker -> Gemini, then the order database. Model calls and refund
+# decisions are recorded in Langfuse.
 # Settings come from the .env file next to this one. Not for a live bank or the public internet (spec W1).
 
 x-app: &app
@@ -21,14 +22,22 @@ services:
   worker:
     <<: *app
     command: ["node", "worker.js"]
+    # An interactive terminal, on which the operator approves refunds: docker compose attach worker (spec AC9.10).
+    stdin_open: true
+    tty: true
+    depends_on: # start and stop order only, as above
+      - redis
+      - postgres
     environment:
       REDIS_URL: redis://redis:6379
+      POSTGRES_HOST: postgres
       # Names without a value are taken from .env. Only the Worker receives these.
       GOOGLE_GENERATIVE_AI_API_KEY:
       GEMINI_MODEL:
       LANGFUSE_PUBLIC_KEY:
       LANGFUSE_SECRET_KEY:
       LANGFUSE_BASE_URL:
+      POSTGRES_PASSWORD:
     stop_grace_period: 60s # one model call may take 30 seconds, and its record must still be sent
 
   redis:
@@ -40,5 +49,18 @@ services:
     volumes:
       - redis-data:/data
 
+  postgres:
+    image: postgres:18.7-alpine
+    restart: on-failure:3 # as above: it stops if POSTGRES_PASSWORD is missing
+    environment:
+      POSTGRES_USER: megashop
+      POSTGRES_DB: megashop
+      POSTGRES_PASSWORD: # used when the empty database is created
+    # No ports: reachable by the other containers only.
+    volumes:
+      - ./db:/docker-entrypoint-initdb.d:ro # creates the orders table and the sample orders
+      - postgres-data:/var/lib/postgresql
+
 volumes:
+  postgres-data:
   redis-data:

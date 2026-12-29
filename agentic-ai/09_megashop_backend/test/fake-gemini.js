@@ -1,4 +1,4 @@
-// Simulates Gemini, and accepts Langfuse records, so failures can be reproduced on demand (C12).
+// Simulates Gemini, and accepts Langfuse records and scores, so failures can be reproduced on demand (C12).
 // The notification's "status" selects the behaviour; any other status gets a normal "low" answer.
 // MODE applies one behaviour to every call. Run alone with `node test/fake-gemini.js` (port 8080).
 import { once } from 'node:events';
@@ -38,6 +38,7 @@ const BEHAVIOURS = {
 export async function startFakeGemini({ port = 0, host = '127.0.0.1', mode } = {}) {
   const calls = []; // { at, input, key }
   const records = []; // Langfuse records, as { name: value } with the span's own fields
+  const scores = []; // Langfuse scores, one entry for each time one was sent
   const seen = new Map();
 
   const server = createServer(async (req, res) => {
@@ -49,6 +50,12 @@ export async function startFakeGemini({ port = 0, host = '127.0.0.1', mode } = {
       records.push(...readSpans(JSON.parse(body)));
       return reply(200, {});
     }
+    if (req.url === '/api/public/scores') {
+      scores.push(...JSON.parse(body));
+      return reply(202, { message: 'Accepted' });
+    }
+    if (req.url === '/records') return reply(200, records);
+    if (req.url === '/scores') return reply(200, scores);
     if (req.url.startsWith('/refuse/')) return reply(401, {}); // Langfuse with wrong credentials
     const input = JSON.parse(body).contents[0].parts[0].text;
     calls.push({ at: Date.now(), input, body, key: req.headers['x-goog-api-key'], url: req.url });
@@ -66,6 +73,7 @@ export async function startFakeGemini({ port = 0, host = '127.0.0.1', mode } = {
   return {
     calls,
     records,
+    scores,
     url: `http://127.0.0.1:${server.address().port}`,
     close: () => {
       server.close();
@@ -77,6 +85,7 @@ export async function startFakeGemini({ port = 0, host = '127.0.0.1', mode } = {
 function readSpans(payload) {
   const spans = payload.resourceSpans.flatMap((r) => r.scopeSpans).flatMap((s) => s.spans);
   return spans.map((span) => ({
+    traceId: span.traceId,
     durationMs: (Number(span.endTimeUnixNano) - Number(span.startTimeUnixNano)) / 1e6,
     ...Object.fromEntries(span.attributes.map(({ key, value }) => [key, Object.values(value)[0]])),
   }));

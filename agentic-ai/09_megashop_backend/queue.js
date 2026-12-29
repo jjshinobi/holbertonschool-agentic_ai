@@ -1,7 +1,10 @@
-// The Redis queue between the webhook and the Worker.
+// The Redis queues: from the webhook to the Worker, and between the steps of the Worker.
 import { Redis } from 'ioredis';
 
 export const QUEUE_NAME = 'payment-notifications';
+// Refunds have a queue of their own, so one that waits for a decision holds up nothing else (AC9.5).
+export const UPDATE_QUEUE_NAME = 'order-updates';
+export const REFUND_QUEUE_NAME = 'refund-approvals';
 export const MAX_CALLS = 4; // BR9
 
 const DEFAULT_REDIS_URL = 'redis://127.0.0.1:6379';
@@ -12,6 +15,14 @@ export const JOB_OPTIONS = {
   backoff: { type: 'custom' },
   removeOnComplete: true, // BR11
   removeOnFail: false, // kept for the operator (AC5.7); the Worker removes them after 7 days
+};
+
+// For both update queues. BR13: every 10 seconds for up to 1 hour.
+export const UPDATE_OPTIONS = {
+  attempts: 360,
+  backoff: { type: 'fixed', delay: 10_000 },
+  removeOnComplete: true,
+  removeOnFail: false,
 };
 
 export function readRedisUrl() {

@@ -21,6 +21,13 @@ export function quote(text) {
   );
 }
 
+// A BR3 field as the webhook queued it. Received text is always quoted, so it cannot be confused with the
+// [bracketed] markers.
+export function formatField({ state, value }) {
+  if (state === 'number') return value;
+  return state === 'text' ? quote(value) : `[${state}]`;
+}
+
 // writeEvent reports a failed write to its caller; without a listener the same failure would also
 // stop the process.
 process.stdout.on('error', () => {});

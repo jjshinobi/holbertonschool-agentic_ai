@@ -1,12 +1,13 @@
-// Lists the jobs that ended as "analysis failed" in the last 7 days (AC5.7).
+// Lists the jobs that ended as "analysis failed" or "update failed" in the last 7 days (AC5.7, AC8.6).
 import { Queue } from 'bullmq';
-import { connectRedis, QUEUE_NAME } from './queue.js';
+import { connectRedis, QUEUE_NAME, REFUND_QUEUE_NAME, UPDATE_QUEUE_NAME } from './queue.js';
 
 const redis = connectRedis({ retryStrategy: () => null, maxRetriesPerRequest: 0 });
-const queue = new Queue(QUEUE_NAME, { connection: redis });
-queue.on('error', () => {});
+const queues = [QUEUE_NAME, UPDATE_QUEUE_NAME, REFUND_QUEUE_NAME].map((name) =>
+  new Queue(name, { connection: redis }).on('error', () => {}),
+);
 try {
-  const jobs = await queue.getFailed();
+  const jobs = (await Promise.all(queues.map((queue) => queue.getFailed()))).flat();
   for (const job of jobs) {
     console.log(`time=${new Date(job.finishedOn).toISOString()} receiptId=${job.id} failure=${job.failedReason}`);
   }
