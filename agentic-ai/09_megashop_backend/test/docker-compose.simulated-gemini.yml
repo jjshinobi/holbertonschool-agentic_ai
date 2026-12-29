@@ -1,0 +1,13 @@
+# Adds a simulated Gemini to the system (C12). Use from the project folder:
+#   docker compose -f docker-compose.yml -f test/docker-compose.simulated-gemini.yml up --build
+services:
+  worker:
+    environment:
+      GEMINI_BASE_URL: http://fake-gemini:8080
+  fake-gemini:
+    image: node:26.13.1-alpine
+    command: ["node", "/fake-gemini.js"]
+    environment:
+      MODE: ${MODE:-}
+    volumes:
+      - ./test/fake-gemini.js:/fake-gemini.js:ro

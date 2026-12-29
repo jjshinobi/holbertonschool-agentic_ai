@@ -1,14 +1,19 @@
-// MegaShop bank payment webhook: trace each notification to the console, then acknowledge it.
+// MegaShop bank payment webhook: queue each notification for the Worker, trace it to the console, then
+// acknowledge it.
 // The sender is NOT verified (spec W1): do not expose publicly or connect to a live bank.
 import { randomUUID } from 'node:crypto';
+import { Queue } from 'bullmq';
 import express from 'express';
+import { cutText, quote, writeEvent } from './console.js';
+import { connectRedis, JOB_OPTIONS, QUEUE_NAME } from './queue.js';
 
 const WEBHOOK_PATH = '/webhooks/payments';
 const DEFAULT_PORT = '3000';
 const MAX_BODY_BYTES = 102_400; // BR5
 const MAX_TEXT_LENGTH = 100; // BR4
+const QUEUE_TIMEOUT_MS = 500; // AC3.3: the 503 must be sent within 1 second
 const STOP_GRACE_MS = 5_000; // below the 10 seconds Docker allows before killing the process
-const TRACED_FIELDS = ['transactionId', 'status', 'amount', 'currency']; // BR3
+const KEPT_FIELDS = ['transactionId', 'status', 'amount', 'currency']; // BR3
 
 // Fixed texts only: parser error messages can quote the request's content (AC2.5, AC2.6).
 const REFUSALS = {
@@ -24,29 +29,61 @@ class Refusal extends Error {
   }
 }
 
-// --- Trace -------------------------------------------------------------------
+// --- Fields ------------------------------------------------------------------
 
-// Resolves once the line is written and rejects if it cannot be. console.log would hide the failure,
-// and BR1 forbids answering 200 without a trace.
-function writeTrace(req, outcome, details) {
-  const line = `time=${new Date().toISOString()} outcome=${outcome} receiptId=${req.receiptId} ${details}\n`;
-  return new Promise((resolve, reject) => {
-    process.stdout.write(line, (err) => (err ? reject(err) : resolve()));
-  });
+// The form in which a BR3 field is queued: its state and, only if it is usable, its value.
+function describeField(value) {
+  if (value === undefined || value === null) return { state: 'not provided' };
+  if (JSON.isRawJSON(value)) return { state: 'number', value: value.rawJSON };
+  if (typeof value === 'number') return { state: 'number', value: String(value) };
+  if (typeof value !== 'string') return { state: 'invalid' };
+  return { state: 'text', value: cutText(value, MAX_TEXT_LENGTH) };
 }
 
 // Received text is always quoted, so it cannot be confused with the [bracketed] markers.
-function formatField(value) {
-  if (value === undefined || value === null) return '[not provided]';
-  if (JSON.isRawJSON(value)) return value.rawJSON;
-  if (typeof value === 'number') return String(value);
-  if (typeof value !== 'string') return '[invalid]';
-  const text = [...value].slice(0, MAX_TEXT_LENGTH).join('');
-  // JSON.stringify leaves some control, invisible, and line-separator characters unescaped.
-  return JSON.stringify(text).replace(
-    /[\p{C}\p{Zl}\p{Zp}]/gu,
-    (char) => `\\u{${char.codePointAt(0).toString(16)}}`,
-  );
+function formatField({ state, value }) {
+  if (state === 'number') return value;
+  return state === 'text' ? quote(value) : `[${state}]`;
+}
+
+// --- Queue -------------------------------------------------------------------
+
+// Commands fail at once while Redis is away. Otherwise they would run when it returns, although the bank
+// was already told 503 and will send the notification again.
+const redis = connectRedis({
+  enableOfflineQueue: false,
+  autoResendUnfulfilledCommands: false,
+  maxRetriesPerRequest: 0,
+});
+let queue;
+
+// Resolves to true only once Redis has accepted the job.
+async function enqueue(receiptId, fields) {
+  if (redis.status !== 'ready') return false;
+  queue ??= new Queue(QUEUE_NAME, { connection: redis }).on('error', () => {});
+  const used = queue;
+  let timer;
+  const timeout = new Promise((resolve, reject) => {
+    timer = setTimeout(() => reject(new Error('queue timeout')), QUEUE_TIMEOUT_MS);
+  });
+  try {
+    const receivedAt = new Date().toISOString();
+    await Promise.race([
+      used.add('analyse', { receivedAt, fields }, { ...JOB_OPTIONS, jobId: receiptId }),
+      timeout,
+    ]);
+    return true;
+  } catch {
+    // Start afresh: a Queue whose first contact with Redis failed never recovers, and a connection that
+    // does not respond must not keep collecting jobs.
+    if (queue === used) {
+      queue = undefined;
+      redis.disconnect(true);
+    }
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 // --- Webhook -----------------------------------------------------------------
@@ -83,15 +120,20 @@ function keepNumbersAsSent(text, notification) {
 
 async function receiveNotification(req, res) {
   const notification = parseNotification(req.body);
-  const fields = TRACED_FIELDS.map((name) => `${name}=${formatField(notification[name])}`);
-  await writeTrace(req, 'received', fields.join(' ')); // before answering: AC1.3, D3
-  res.type('text/plain').send('OK');
+  const fields = Object.fromEntries(KEPT_FIELDS.map((name) => [name, describeField(notification[name])]));
+  const details = KEPT_FIELDS.map((name) => `${name}=${formatField(fields[name])}`).join(' ');
+
+  // Queue, then trace, then answer (D3, D8).
+  const queued = await enqueue(req.receiptId, fields);
+  await writeEvent(queued ? 'received' : '"not queued"', req.receiptId, details);
+  if (queued) res.type('text/plain').send('OK');
+  else res.status(503).type('text/plain').send('temporarily unavailable');
 }
 
 async function refuse(err, req, res, next) {
   const reason = REFUSALS[err.status];
   if (!reason) throw err;
-  await writeTrace(req, 'refused', `reason="${reason}"`);
+  await writeEvent('refused', req.receiptId, `reason="${reason}"`);
   res.status(err.status).type('text/plain').send(reason);
 }
 
@@ -136,11 +178,6 @@ function readPort() {
   return Number(value);
 }
 
-// writeTrace reports a failed write to its caller; without a listener the same failure would also
-// stop the process.
-process.stdout.on('error', () => {});
-process.stderr.on('error', () => {});
-
 const server = app.listen(readPort(), (err) => {
   if (err) {
     console.error(`Cannot start: ${err.message}`);
@@ -152,7 +189,7 @@ const server = app.listen(readPort(), (err) => {
 // Stop accepting connections, finish the requests in progress, then exit. Connections left open by the
 // sender must not delay the exit: idle ones are closed at once, unfinished ones after the grace period.
 function stop() {
-  server.close();
+  server.close(() => redis.disconnect());
   setInterval(() => server.closeIdleConnections(), 50).unref();
   setTimeout(() => server.closeAllConnections(), STOP_GRACE_MS).unref();
 }

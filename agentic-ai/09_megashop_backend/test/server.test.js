@@ -4,14 +4,16 @@ import { createServer, request } from 'node:http';
 import { connect } from 'node:net';
 import { test } from 'node:test';
 import { gzipSync } from 'node:zlib';
-import { PATH, post, spawnServer, startServer } from './helpers.js';
+import { PATH, post, spawnServer, startRedis, startServer } from './helpers.js';
+
+const redis = await startRedis();
 
 const VALID = { transactionId: 'tx-1', status: 'PAID', amount: 12.5, currency: 'EUR' };
 const PREFIX = /^time=\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z outcome=(received|refused) receiptId=([0-9a-f-]{36}) /;
 
 // Sends each body to a fresh server; returns the answers and the trace lines.
 async function send(bodies, headers) {
-  const server = await startServer();
+  const server = await startServer(redis);
   const answers = [];
   let traces;
   try {
@@ -48,7 +50,7 @@ test('AC1.1, AC1.2: acknowledges with 200 OK and writes exactly one labelled tra
 
 test('AC1.3: the trace is already out when the server is killed right after answering', async () => {
   for (let i = 0; i < 5; i += 1) {
-    const server = await startServer();
+    const server = await startServer(redis);
     assert.equal((await post(server.url, JSON.stringify(VALID))).status, 200);
     assert.equal((await server.stop('SIGKILL')).length, 1);
   }
@@ -105,7 +107,7 @@ const REFUSED = [
 ];
 
 test('AC2.1-AC2.7: each refusal has its status, one safe trace, a safe answer, and the service goes on', async (t) => {
-  const server = await startServer();
+  const server = await startServer(redis);
   t.after(() => server.stop());
   for (const [name, body, headers, status] of REFUSED) {
     await t.test(name, async () => {
@@ -131,7 +133,7 @@ test('AC2.1-AC2.7: each refusal has its status, one safe trace, a safe answer, a
 });
 
 test('AC2.1: a JSON request with no body at all is refused with 400', async (t) => {
-  const server = await startServer();
+  const server = await startServer(redis);
   t.after(() => server.stop());
   assert.equal(await rawPost(server.url, { 'content-type': 'application/json', 'content-length': 0 }), 400);
   assert.equal(await rawPost(server.url, { 'content-type': 'application/json', 'transfer-encoding': 'chunked' }), 400);
@@ -156,7 +158,7 @@ test('BR5: exactly 102,400 bytes is accepted, one more is refused, also when com
 });
 
 test('AC2.8: other paths and methods answer 404 without a trace', async () => {
-  const server = await startServer();
+  const server = await startServer(redis);
   const json = { 'content-type': 'application/json' };
   try {
     for (const path of ['/', '/webhooks', `${PATH}/`, `${PATH}/x`, '/Webhooks/Payments', '/%zz']) {
@@ -172,7 +174,7 @@ test('AC2.8: other paths and methods answer 404 without a trace', async () => {
 });
 
 test('BR1: answers 500, not 200, and keeps running when the trace cannot be written', async () => {
-  const server = await startServer();
+  const server = await startServer(redis);
   server.child.stdout.destroy(); // the console goes away
   for (let i = 0; i < 3; i += 1) {
     const res = await post(server.url, JSON.stringify(VALID));
@@ -220,7 +222,7 @@ test('AC1.1: deeply nested but valid content is acknowledged', async () => {
 });
 
 test('AC2.7: a sender that disconnects halfway does not stop the service', async (t) => {
-  const server = await startServer();
+  const server = await startServer(redis);
   t.after(() => server.stop());
   const socket = connect(server.port, '127.0.0.1');
   await once(socket, 'connect');
@@ -230,7 +232,7 @@ test('AC2.7: a sender that disconnects halfway does not stop the service', async
 });
 
 test('Stop: a request in progress is finished, then the process exits with code 0', async () => {
-  const server = await startServer();
+  const server = await startServer(redis);
   const req = request(server.url + PATH, { method: 'POST', headers: { 'content-type': 'application/json' } });
   const response = once(req, 'response');
   req.write('{"status":');
@@ -249,7 +251,7 @@ test('Stop: a request in progress is finished, then the process exits with code 
 });
 
 test('Stop: a request that never completes cannot keep the process running', async () => {
-  const server = await startServer();
+  const server = await startServer(redis);
   const socket = connect(server.port, '127.0.0.1').on('error', () => {});
   await once(socket, 'connect');
   socket.write(`POST ${PATH} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 50\r\n\r\n{"a`);
