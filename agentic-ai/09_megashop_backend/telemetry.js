@@ -1,16 +1,22 @@
-// Records every model call in Langfuse through OpenTelemetry (S6, C11).
+// Records every model call in Langfuse through OpenTelemetry (S6, C11), and every decision as a score (S10).
+import { setTimeout as sleep } from 'node:timers/promises';
 import { SpanKind, SpanStatusCode } from '@opentelemetry/api';
 import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-http';
 import { resourceFromAttributes } from '@opentelemetry/resources';
 import { BatchSpanProcessor, TracerProvider } from '@opentelemetry/sdk-trace';
 import { INSTRUCTIONS } from './gemini.js';
 
+const SCORE_NAME = 'human-approval';
+const SCORE_ATTEMPTS = 3; // AC10.3
+const SCORE_TIMEOUT_MS = 5_000;
+
 export function startTelemetry() {
   const { LANGFUSE_BASE_URL, LANGFUSE_PUBLIC_KEY, LANGFUSE_SECRET_KEY, GEMINI_MODEL } = process.env;
-  const credentials = Buffer.from(`${LANGFUSE_PUBLIC_KEY}:${LANGFUSE_SECRET_KEY}`).toString('base64');
+  const baseUrl = LANGFUSE_BASE_URL.replace(/\/+$/, '');
+  const authorization = `Basic ${Buffer.from(`${LANGFUSE_PUBLIC_KEY}:${LANGFUSE_SECRET_KEY}`).toString('base64')}`;
   const exporter = new OTLPTraceExporter({
-    url: `${LANGFUSE_BASE_URL.replace(/\/+$/, '')}/api/public/otel/v1/traces`,
-    headers: { authorization: `Basic ${credentials}`, 'x-langfuse-ingestion-version': '4' },
+    url: `${baseUrl}/api/public/otel/v1/traces`,
+    headers: { authorization, 'x-langfuse-ingestion-version': '4' },
   });
   // Batches are sent in the background every 5 seconds, so Langfuse never delays a job (AC6.3).
   const provider = new TracerProvider({
@@ -20,7 +26,8 @@ export function startTelemetry() {
   const tracer = provider.getTracer('megashop-worker');
 
   return {
-    // Runs one model call and records its input, answer, tokens, duration, and any failure.
+    // Runs one model call and records its input, answer, tokens, duration, and any failure. `call` also gets
+    // the ID of the Langfuse trace.
     async record({ receiptId, callNumber, input }, call) {
       const span = tracer.startSpan('analyse-notification', {
         kind: SpanKind.CLIENT,
@@ -43,7 +50,7 @@ export function startTelemetry() {
           'langfuse.observation.usage_details': JSON.stringify({ input: inputTokens, output: outputTokens }),
         });
       try {
-        return await call(recordAnswer);
+        return await call(recordAnswer, span.spanContext().traceId);
       } catch (err) {
         span.setStatus({ code: SpanStatusCode.ERROR, message: err.message });
         span.setAttributes({
@@ -55,10 +62,52 @@ export function startTelemetry() {
         span.end();
       }
     },
+    // Attaches the operator's decision to the trace of the model call. OpenTelemetry has no scores, so this
+    // uses Langfuse's own API. Never rejects: the decision counts even if it cannot be recorded (D22).
+    async recordDecision({ receiptId, traceId, value, decidedAt }) {
+      const score = {
+        id: `${SCORE_NAME}-${traceId}`, // with the name and date, makes a repeated score replace itself (AC10.4)
+        timestamp: decidedAt,
+        traceId,
+        name: SCORE_NAME,
+        value,
+        dataType: 'CATEGORICAL',
+        metadata: { receiptId },
+      };
+      for (let attempt = 1; ; attempt += 1) {
+        const { error, temporary } = await sendScore(`${baseUrl}/api/public/scores`, authorization, score);
+        if (!error) return;
+        if (!temporary || attempt >= SCORE_ATTEMPTS) {
+          reportFailure(`score=${SCORE_NAME} receiptId=${receiptId} error=${error}`);
+          return;
+        }
+        await sleep(attempt * 1_000);
+      }
+    },
     // Sends what is still waiting (AC6.4). Failures are already reported by the exporter.
     stop: () => provider.shutdown().catch(() => {}),
   };
 }
+
+async function sendScore(url, authorization, score) {
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { authorization, 'content-type': 'application/json' },
+      body: JSON.stringify([score]),
+      signal: AbortSignal.timeout(SCORE_TIMEOUT_MS),
+    });
+    await res.body?.cancel();
+    // 207 means that Langfuse read the request but refused the score.
+    if (res.ok && res.status !== 207) return {};
+    return { error: res.status, temporary: res.status === 429 || res.status >= 500 };
+  } catch (err) {
+    return { error: err.cause?.code ?? err.name, temporary: true };
+  }
+}
+
+const reportFailure = (details) =>
+  console.error(`time=${new Date().toISOString()} event="Langfuse recording failed" ${details}`);
 
 // OpenTelemetry drops failed exports silently by default. Only the error's code is shown: its text could
 // contain the server's answer.
@@ -67,10 +116,7 @@ function reportingFailures(exporter) {
     export(spans, done) {
       exporter.export(spans, (result) => {
         if (result.error) {
-          const reason = result.error.code ?? result.error.name;
-          console.error(
-            `time=${new Date().toISOString()} event="Langfuse recording failed" records=${spans.length} error=${reason}`,
-          );
+          reportFailure(`records=${spans.length} error=${result.error.code ?? result.error.name}`);
         }
         done(result);
       });

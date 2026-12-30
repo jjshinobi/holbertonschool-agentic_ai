@@ -4,7 +4,7 @@
 import { randomUUID } from 'node:crypto';
 import { Queue } from 'bullmq';
 import express from 'express';
-import { cutText, quote, writeEvent } from './console.js';
+import { cutText, formatField, writeEvent } from './console.js';
 import { connectRedis, JOB_OPTIONS, QUEUE_NAME } from './queue.js';
 
 const WEBHOOK_PATH = '/webhooks/payments';
@@ -38,12 +38,6 @@ function describeField(value) {
   if (typeof value === 'number') return { state: 'number', value: String(value) };
   if (typeof value !== 'string') return { state: 'invalid' };
   return { state: 'text', value: cutText(value, MAX_TEXT_LENGTH) };
-}
-
-// Received text is always quoted, so it cannot be confused with the [bracketed] markers.
-function formatField({ state, value }) {
-  if (state === 'number') return value;
-  return state === 'text' ? quote(value) : `[${state}]`;
 }
 
 // --- Queue -------------------------------------------------------------------
