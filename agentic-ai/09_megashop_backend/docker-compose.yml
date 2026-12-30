@@ -1,0 +1,44 @@
+# MegaShop backend: webhook -> Redis queue -> Worker -> Gemini, with each model call recorded in Langfuse.
+# Settings come from the .env file next to this one. Not for a live bank or the public internet (spec W1).
+
+x-app: &app
+  build: .
+  image: megashop-backend
+  restart: on-failure:3 # recovers from a crash without endlessly repeating a configuration error
+  # Start order only: both services wait for Redis themselves, at start and later (spec D12). It also makes
+  # Compose stop them before Redis, so a job in progress can still be completed.
+  depends_on:
+    - redis
+
+services:
+  webhook:
+    <<: *app
+    environment:
+      REDIS_URL: redis://redis:6379
+    ports:
+      - "127.0.0.1:${PORT:-3000}:3000" # this machine only
+
+  worker:
+    <<: *app
+    command: ["node", "worker.js"]
+    environment:
+      REDIS_URL: redis://redis:6379
+      # Names without a value are taken from .env. Only the Worker receives these.
+      GOOGLE_GENERATIVE_AI_API_KEY:
+      GEMINI_MODEL:
+      LANGFUSE_PUBLIC_KEY:
+      LANGFUSE_SECRET_KEY:
+      LANGFUSE_BASE_URL:
+    stop_grace_period: 60s # one model call may take 30 seconds, and its record must still be sent
+
+  redis:
+    image: redis:8.12.2-alpine
+    # Saves accepted jobs to disk every second (spec QR5, D14).
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec"]
+    restart: unless-stopped
+    # No ports: reachable by the other two containers only.
+    volumes:
+      - redis-data:/data
+
+volumes:
+  redis-data:
